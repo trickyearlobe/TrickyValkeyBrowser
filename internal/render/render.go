@@ -1,5 +1,9 @@
 // Package render turns raw stored values into something readable: pretty JSON
 // (preserving key order and number precision), plain text, or a hex dump.
+//
+// Everything here treats its input as hostile: output size and JSON nesting are
+// bounded, and invisible or direction-changing characters are made visible so
+// that key names and values cannot be spoofed.
 package render
 
 import (
@@ -7,9 +11,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -27,12 +33,23 @@ type Result struct {
 	Kind Kind
 	Text string
 	// HasTypeHints is true when the JSON contains Jackson-style polymorphic type
-	// information that StripTypeHints would remove.
+	// information that hiding type hints would remove.
 	HasTypeHints bool
+	// Truncated is true when the rendered output was cut at MaxOutputBytes.
+	Truncated bool
 }
 
-// MaxHexBytes caps how much of a binary value is hex-dumped.
-const MaxHexBytes = 4096
+const (
+	// MaxHexBytes caps how much of a binary value is hex-dumped.
+	MaxHexBytes = 4096
+	// MaxDepth is the deepest JSON nesting that is pretty-printed; deeper
+	// documents are shown as text.
+	MaxDepth = 64
+	// MaxOutputBytes caps the size of any rendered value.
+	MaxOutputBytes = 1 << 20
+	// MaxInlineBytes caps a single collection element or field as displayed.
+	MaxInlineBytes = 4096
+)
 
 // Value renders b. When stripHints is true, Jackson type hints are removed from JSON.
 func Value(b []byte, stripHints bool) Result {
@@ -41,54 +58,106 @@ func Value(b []byte, stripHints bool) Result {
 		if stripHints {
 			v = strip(v)
 		}
-		var buf bytes.Buffer
-		write(&buf, v, 0)
-		return Result{Kind: KindJSON, Text: buf.String(), HasTypeHints: hints}
+		w := &limitWriter{max: MaxOutputBytes}
+		write(w, v, 0)
+		return Result{Kind: KindJSON, Text: w.String(), HasTypeHints: hints, Truncated: w.full}
 	}
-	if utf8.Valid(b) && printable(b) {
-		return Result{Kind: KindText, Text: string(b)}
+	if utf8.Valid(b) && !hasControl(b) {
+		text, cut := clip(Visible(string(b), true), MaxOutputBytes)
+		return Result{Kind: KindText, Text: text, Truncated: cut}
 	}
-	if len(b) > MaxHexBytes {
+	cut := len(b) > MaxHexBytes
+	if cut {
 		b = b[:MaxHexBytes]
 	}
-	return Result{Kind: KindBinary, Text: hex.Dump(b)}
+	return Result{Kind: KindBinary, Text: hex.Dump(b), Truncated: cut}
 }
 
-// Inline renders a short value (hash field, list element) on one line where possible.
+// Inline renders a collection element or field on one line, capped at MaxInlineBytes.
 func Inline(b []byte) string {
-	if utf8.Valid(b) && printable(b) {
-		return string(b)
+	if utf8.Valid(b) && !hasControl(b) {
+		s, cut := clip(Visible(string(b), false), MaxInlineBytes)
+		if cut {
+			s += "…"
+		}
+		return s
 	}
-	if len(b) > 256 {
-		return hex.EncodeToString(b[:256]) + "…"
+	if len(b) > MaxInlineBytes/2 {
+		return hex.EncodeToString(b[:MaxInlineBytes/2]) + "…"
 	}
 	return hex.EncodeToString(b)
 }
 
-// DisplayKey renders a key name safely for display: valid printable UTF-8 as is,
-// anything else Go-quoted.
-func DisplayKey(k string) string {
-	if utf8.ValidString(k) && printable([]byte(k)) {
-		return k
+// DisplayKey renders a key name for display. Printable text is shown as is;
+// control, format (e.g. bidi overrides, zero-width) and invalid bytes are escaped.
+func DisplayKey(k string) string { return Visible(k, false) }
+
+// Visible escapes characters that would be invisible or misleading when shown:
+// invalid UTF-8 bytes become \xNN, and control or format characters become
+// \uXXXX. With keepWhitespace, newline, carriage return and tab are kept.
+func Visible(s string, keepWhitespace bool) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && size <= 1:
+			fmt.Fprintf(&b, `\x%02x`, s[i])
+		case keepWhitespace && (r == '\n' || r == '\r' || r == '\t'):
+			b.WriteRune(r)
+		case suspicious(r):
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			b.WriteString(s[i : i+size])
+		}
+		i += size
 	}
-	return strings.Trim(quoteASCII(k), `"`)
+	return b.String()
 }
 
-func quoteASCII(s string) string {
-	b, _ := json.Marshal(s) // escapes control characters; invalid UTF-8 becomes U+FFFD
-	return string(b)
+// suspicious reports control characters (C0, DEL, C1), format characters (bidi
+// overrides, zero-width characters, BOM) and line/paragraph separators.
+func suspicious(r rune) bool {
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029'
 }
 
-func printable(b []byte) bool {
-	for _, r := range string(b) {
-		if r == '\n' || r == '\r' || r == '\t' {
-			continue
-		}
-		if r < 0x20 || r == 0x7f || r == utf8.RuneError {
-			return false
+// hasControl reports C0 controls other than common whitespace, or DEL: a sign
+// that the value is binary rather than text.
+func hasControl(b []byte) bool {
+	for _, c := range b {
+		if (c < 0x20 && c != '\n' && c != '\r' && c != '\t') || c == 0x7f {
+			return true
 		}
 	}
-	return true
+	return false
+}
+
+func clip(s string, max int) (string, bool) {
+	if len(s) <= max {
+		return s, false
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut], true
+}
+
+// limitWriter stops accepting output after max bytes.
+type limitWriter struct {
+	bytes.Buffer
+	max  int
+	full bool
+}
+
+func (w *limitWriter) str(s string) {
+	if w.full {
+		return
+	}
+	if w.Len()+len(s) > w.max {
+		s, _ = clip(s, w.max-w.Len())
+		w.full = true
+	}
+	w.WriteString(s)
 }
 
 // ---- ordered JSON model -------------------------------------------------------
@@ -101,6 +170,8 @@ type member struct {
 // object keeps members in document order.
 type object []member
 
+var errTooDeep = errors.New("JSON nested too deeply")
+
 func parse(b []byte) (any, error) {
 	trimmed := bytes.TrimSpace(b)
 	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[' && trimmed[0] != '"') {
@@ -109,7 +180,7 @@ func parse(b []byte) (any, error) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
-	v, err := decode(dec)
+	v, err := decode(dec, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -119,13 +190,16 @@ func parse(b []byte) (any, error) {
 	return v, nil
 }
 
-func decode(dec *json.Decoder) (any, error) {
+func decode(dec *json.Decoder, depth int) (any, error) {
 	tok, err := dec.Token()
 	if err != nil {
 		return nil, err
 	}
 	switch t := tok.(type) {
 	case json.Delim:
+		if depth >= MaxDepth {
+			return nil, errTooDeep
+		}
 		switch t {
 		case '{':
 			obj := object{}
@@ -138,7 +212,7 @@ func decode(dec *json.Decoder) (any, error) {
 				if !ok {
 					return nil, errors.New("bad object key")
 				}
-				v, err := decode(dec)
+				v, err := decode(dec, depth+1)
 				if err != nil {
 					return nil, err
 				}
@@ -151,7 +225,7 @@ func decode(dec *json.Decoder) (any, error) {
 		case '[':
 			arr := []any{}
 			for dec.More() {
-				v, err := decode(dec)
+				v, err := decode(dec, depth+1)
 				if err != nil {
 					return nil, err
 				}
@@ -168,53 +242,82 @@ func decode(dec *json.Decoder) (any, error) {
 	}
 }
 
-func write(buf *bytes.Buffer, v any, depth int) {
+func write(w *limitWriter, v any, depth int) {
 	indent := func(d int) {
-		buf.WriteByte('\n')
-		buf.WriteString(strings.Repeat("  ", d))
+		w.str("\n")
+		w.str(strings.Repeat("  ", d))
+	}
+	if w.full {
+		return
 	}
 	switch t := v.(type) {
 	case object:
 		if len(t) == 0 {
-			buf.WriteString("{}")
+			w.str("{}")
 			return
 		}
-		buf.WriteByte('{')
+		w.str("{")
 		for i, m := range t {
+			if w.full {
+				return
+			}
 			if i > 0 {
-				buf.WriteByte(',')
+				w.str(",")
 			}
 			indent(depth + 1)
-			kb, _ := json.Marshal(m.key)
-			buf.Write(kb)
-			buf.WriteString(": ")
-			write(buf, m.val, depth+1)
+			w.str(quote(m.key))
+			w.str(": ")
+			write(w, m.val, depth+1)
 		}
 		indent(depth)
-		buf.WriteByte('}')
+		w.str("}")
 	case []any:
 		if len(t) == 0 {
-			buf.WriteString("[]")
+			w.str("[]")
 			return
 		}
-		buf.WriteByte('[')
+		w.str("[")
 		for i, e := range t {
+			if w.full {
+				return
+			}
 			if i > 0 {
-				buf.WriteByte(',')
+				w.str(",")
 			}
 			indent(depth + 1)
-			write(buf, e, depth+1)
+			write(w, e, depth+1)
 		}
 		indent(depth)
-		buf.WriteByte(']')
+		w.str("]")
 	case json.Number:
-		buf.WriteString(t.String())
+		w.str(t.String())
+	case string:
+		w.str(quote(t))
 	case nil:
-		buf.WriteString("null")
-	default:
-		b, _ := json.Marshal(t)
-		buf.Write(b)
+		w.str("null")
+	case bool:
+		if t {
+			w.str("true")
+		} else {
+			w.str("false")
+		}
 	}
+}
+
+// quote produces a JSON string literal in which suspicious characters are
+// written as \u escapes, so the output is still valid JSON but nothing hides.
+func quote(s string) string {
+	b, _ := json.Marshal(s)
+	q := string(b)
+	var out strings.Builder
+	for _, r := range q {
+		if suspicious(r) {
+			fmt.Fprintf(&out, `\u%04x`, r)
+		} else {
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
 }
 
 // ---- Jackson type hints -------------------------------------------------------

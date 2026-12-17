@@ -55,3 +55,56 @@ func TestDisplayKey(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
+
+func TestNestingBombIsBounded(t *testing.T) {
+	// 10,000 levels of [[[...]]]: must not be pretty-printed.
+	bomb := strings.Repeat("[", 10000) + strings.Repeat("]", 10000)
+	r := Value([]byte(bomb), false)
+	if r.Kind == KindJSON {
+		t.Fatal("deeply nested JSON must not be pretty-printed")
+	}
+	if len(r.Text) > MaxOutputBytes {
+		t.Fatalf("output %d bytes exceeds cap", len(r.Text))
+	}
+	// Just under the depth cap still renders, and output stays bounded.
+	ok := strings.Repeat("[", MaxDepth) + strings.Repeat("]", MaxDepth)
+	if r := Value([]byte(ok), false); r.Kind != KindJSON {
+		t.Fatalf("depth %d should render as JSON, got %s", MaxDepth, r.Kind)
+	}
+}
+
+func TestOutputCap(t *testing.T) {
+	big := "[" + strings.TrimSuffix(strings.Repeat(`"xxxxxxxxxxxxxxxx",`, 200000), ",") + "]"
+	r := Value([]byte(big), false)
+	if r.Kind != KindJSON || !r.Truncated || len(r.Text) > MaxOutputBytes {
+		t.Fatalf("kind=%s truncated=%v len=%d", r.Kind, r.Truncated, len(r.Text))
+	}
+	long := strings.Repeat("y", MaxOutputBytes+10)
+	if r := Value([]byte(long), false); !r.Truncated || len(r.Text) > MaxOutputBytes {
+		t.Fatalf("text not capped: %d", len(r.Text))
+	}
+	if s := Inline([]byte(long)); len(s) > MaxInlineBytes+len("…") {
+		t.Fatalf("inline not capped: %d", len(s))
+	}
+}
+
+func TestSpoofingCharactersAreEscaped(t *testing.T) {
+	if got := DisplayKey("orders:\u202egnp.exe"); got != `orders:\u202egnp.exe` {
+		t.Errorf("bidi override not escaped: %q", got)
+	}
+	if got := DisplayKey("a\u200bb"); got != `a\u200bb` {
+		t.Errorf("zero-width space not escaped: %q", got)
+	}
+	if got := DisplayKey("c1\u0085x"); got != `c1\u0085x` {
+		t.Errorf("C1 control not escaped: %q", got)
+	}
+	if a, b := DisplayKey("k\xff"), DisplayKey("k\xfe"); a == b || a != `k\xff` {
+		t.Errorf("distinct invalid bytes must render distinctly: %q %q", a, b)
+	}
+	if r := Value([]byte(`{"name":"x\u202ey"}`), false); !strings.Contains(r.Text, `\u202e`) {
+		t.Errorf("bidi inside JSON string not escaped: %s", r.Text)
+	}
+	if r := Value([]byte("line1\nline2\u202e"), false); r.Text != "line1\nline2\\u202e" {
+		t.Errorf("text: %q", r.Text)
+	}
+}

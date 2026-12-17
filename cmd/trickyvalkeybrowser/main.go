@@ -89,7 +89,7 @@ func run(log *slog.Logger) error {
 		if err != nil {
 			return err
 		}
-		ttl, err := time.ParseDuration(env("TVB_SESSION_TTL", "8h"))
+		ttl, err := time.ParseDuration(env("TVB_SESSION_TTL", "1h"))
 		if err != nil {
 			return fmt.Errorf("TVB_SESSION_TTL: %w", err)
 		}
@@ -104,10 +104,13 @@ func run(log *slog.Logger) error {
 			ClientID:     env("TVB_OIDC_CLIENT_ID", ""),
 			ClientSecret: clientSecret,
 			PublicURL:    env("TVB_PUBLIC_URL", ""),
-			Scopes:       scopes,
-			GroupsClaim:  env("TVB_OIDC_GROUPS_CLAIM", "groups"),
-			SessionTTL:   ttl,
-			SessionKey:   []byte(sessionKey),
+			// Only for local testing: allow http, which makes cookies non-Secure.
+			AllowInsecureHTTP: env("TVB_ALLOW_INSECURE_HTTP", "false") == "true",
+			RelevantGroups:    policy.Relevant,
+			Scopes:            scopes,
+			GroupsClaim:       env("TVB_OIDC_GROUPS_CLAIM", "groups"),
+			SessionTTL:        ttl,
+			SessionKey:        []byte(sessionKey),
 		}, log)
 		if err != nil {
 			return err

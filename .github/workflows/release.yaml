@@ -1,59 +1,80 @@
 name: release
 
-# Push a semver tag (e.g. v0.1.0) to publish a signed multi-arch image to Docker Hub.
-# Needs repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (a Docker Hub
-# access token with read/write scope). Optional repository variable
-# DOCKERHUB_NAMESPACE (defaults to trickyearlobe).
+# Push a semver tag (e.g. v0.1.0) on a commit that is on main to publish a signed
+# multi-arch image to GitHub Container Registry. No stored credentials: the
+# image is pushed with the job's GITHUB_TOKEN and signed keylessly with cosign.
+#
+# Actions are pinned to full commit SHAs (Dependabot updates them).
 on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write # GitHub Release
-  id-token: write # cosign keyless signing
+permissions: {}
 
 env:
-  IMAGE: docker.io/${{ vars.DOCKERHUB_NAMESPACE || 'trickyearlobe' }}/trickyvalkeybrowser
+  IMAGE: ghcr.io/${{ github.repository_owner }}/trickyvalkeybrowser
 
 jobs:
-  release:
+  test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     services:
       valkey:
         image: valkey/valkey:9-alpine
         ports: ["6379:6379"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@v5
+          persist-credentials: false
+      - name: Tag must point to a commit on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: true
       - name: Test
         env:
           TVB_TEST_VALKEY_ADDR: localhost:6379
         run: make test
+      - name: govulncheck (source and binary)
+        run: |
+          make build
+          go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+          go run golang.org/x/vuln/cmd/govulncheck@latest -mode=binary bin/trickyvalkeybrowser
 
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    # Protect this environment in the repository settings (tag rule / reviewer).
+    environment: release
+    permissions:
+      contents: write # GitHub Release
+      packages: write # push to GHCR
+      id-token: write # cosign keyless signing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Image metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+            type=semver,pattern={{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
       - name: Build & push (multi-arch, provenance + SBOM)
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -62,21 +83,24 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ github.ref_name }}
-          provenance: true
+          provenance: mode=max
           sbom: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # No shared build cache for releases: always build from the pinned inputs.
+          no-cache: true
 
-      - uses: sigstore/cosign-installer@v3
-      - name: Sign image (keyless)
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign image index and every platform image (keyless)
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+        run: cosign sign --yes --recursive "${IMAGE}@${DIGEST}"
 
       - name: GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           DIGEST: ${{ steps.build.outputs.digest }}
+          PRERELEASE: ${{ contains(github.ref_name, '-') }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" --generate-notes \
-            --notes "Image: \`${IMAGE}:${GITHUB_REF_NAME#v}\` (digest \`${DIGEST}\`), signed with cosign (keyless)."
+          flags=(--generate-notes --verify-tag)
+          [ "$PRERELEASE" = true ] && flags+=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}" -R "$GITHUB_REPOSITORY" \
+            --notes "Image: \`${IMAGE}@${DIGEST}\` (tag \`${GITHUB_REF_NAME#v}\`). Signed with cosign keyless; see the README to verify."

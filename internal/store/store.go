@@ -31,10 +31,30 @@ type Limits struct {
 	MaxElements   int // elements of a collection
 	ScanBatch     int // COUNT hint per SCAN call
 	MaxScanCalls  int // SCAN calls per page request
+	// MaxCollectionBytes refuses to read the elements of a collection whose
+	// MEMORY USAGE exceeds it (the metadata is still shown).
+	MaxCollectionBytes int64
+	// CollectionBudget caps the total bytes of collection elements read for one view.
+	CollectionBudget int
 }
 
 // DefaultLimits are sensible for interactive use.
-var DefaultLimits = Limits{MaxValueBytes: 256 << 10, MaxElements: 500, ScanBatch: 1000, MaxScanCalls: 50}
+var DefaultLimits = Limits{
+	MaxValueBytes:      256 << 10,
+	MaxElements:        500,
+	ScanBatch:          1000,
+	MaxScanCalls:       20,
+	MaxCollectionBytes: 8 << 20,
+	CollectionBudget:   1 << 20,
+}
+
+// exactMemoryBelow is the collection length up to which MEMORY USAGE is asked to
+// look at every element (SAMPLES 0) rather than estimate from a sample.
+const exactMemoryBelow = 10000
+
+// elementBatch is how many collection elements are fetched per call, so that the
+// byte budget is checked often.
+const elementBatch = 50
 
 // Store is a read-only view of a Valkey database.
 type Store struct {
@@ -121,6 +141,8 @@ type Value struct {
 	Raw       []byte        // string values
 	Fields    []Field       // collection values
 	Truncated bool
+	// TooLarge is true when the collection was not read because of its size.
+	TooLarge bool
 }
 
 // ErrNotFound is returned for keys that do not exist (or expired).
@@ -145,100 +167,177 @@ func (s *Store) Get(ctx context.Context, key string) (Value, error) {
 			v.TTL = time.Duration(ms) * time.Millisecond
 		}
 	}
-	if mem, err := s.client.Do(ctx, b.MemoryUsage().Key(key).Build()).AsInt64(); err == nil {
-		v.Memory = mem
-	}
-	max := int64(s.limits.MaxElements)
-	switch typ {
-	case "string":
+
+	if typ == "string" {
+		if mem, err := s.client.Do(ctx, b.MemoryUsage().Key(key).Build()).AsInt64(); err == nil {
+			v.Memory = mem
+		}
 		v.Length, err = s.client.Do(ctx, b.Strlen().Key(key).Build()).AsInt64()
 		if err != nil {
 			return v, err
 		}
-		end := int64(s.limits.MaxValueBytes) - 1
-		raw, err := s.client.Do(ctx, b.Getrange().Key(key).Start(0).End(end).Build()).AsBytes()
+		raw, err := s.client.Do(ctx, b.Getrange().Key(key).Start(0).End(int64(s.limits.MaxValueBytes)-1).Build()).AsBytes()
 		if err != nil {
 			return v, err
 		}
 		v.Raw = raw
 		v.Truncated = v.Length > int64(len(raw))
+		return v, nil
+	}
+
+	switch typ {
 	case "hash":
-		v.Length, _ = s.client.Do(ctx, b.Hlen().Key(key).Build()).AsInt64()
+		v.Length, err = s.client.Do(ctx, b.Hlen().Key(key).Build()).AsInt64()
+	case "list":
+		v.Length, err = s.client.Do(ctx, b.Llen().Key(key).Build()).AsInt64()
+	case "set":
+		v.Length, err = s.client.Do(ctx, b.Scard().Key(key).Build()).AsInt64()
+	case "zset":
+		v.Length, err = s.client.Do(ctx, b.Zcard().Key(key).Build()).AsInt64()
+	case "stream":
+		v.Length, err = s.client.Do(ctx, b.Xlen().Key(key).Build()).AsInt64()
+	default:
+		return v, fmt.Errorf("unsupported type %q", typ)
+	}
+	if err != nil {
+		return v, err
+	}
+	mu := b.MemoryUsage().Key(key)
+	var memCmd valkey.Completed
+	if v.Length <= exactMemoryBelow {
+		memCmd = mu.Samples(0).Build()
+	} else {
+		memCmd = mu.Build()
+	}
+	if mem, err := s.client.Do(ctx, memCmd).AsInt64(); err == nil {
+		v.Memory = mem
+	}
+	if v.Memory > s.limits.MaxCollectionBytes {
+		v.TooLarge = true
+		v.Truncated = v.Length > 0
+		return v, nil
+	}
+
+	r := elementReader{max: s.limits.MaxElements, budget: s.limits.CollectionBudget}
+	// Size batches from the average element size so a batch stays near the budget.
+	batch := int64(elementBatch)
+	if v.Memory > 0 && v.Length > 0 {
+		if avg := v.Memory / v.Length; avg > 0 {
+			batch = min(max(int64(s.limits.CollectionBudget)/(4*avg), 1), elementBatch)
+		}
+	}
+	switch typ {
+	case "hash":
 		var cur uint64
-		for {
-			e, err := s.client.Do(ctx, b.Hscan().Key(key).Cursor(cur).Count(200).Build()).AsScanEntry()
+		for !r.done() {
+			e, err := s.client.Do(ctx, b.Hscan().Key(key).Cursor(cur).Count(batch).Build()).AsScanEntry()
 			if err != nil {
 				return v, err
 			}
-			for i := 0; i+1 < len(e.Elements); i += 2 {
-				v.Fields = append(v.Fields, Field{Name: e.Elements[i], Value: e.Elements[i+1]})
+			for i := 0; i+1 < len(e.Elements) && !r.done(); i += 2 {
+				r.add(Field{Name: e.Elements[i], Value: e.Elements[i+1]})
 			}
-			cur = e.Cursor
-			if cur == 0 || int64(len(v.Fields)) >= max {
+			if cur = e.Cursor; cur == 0 {
 				break
 			}
 		}
-		sort.Slice(v.Fields, func(i, j int) bool { return v.Fields[i].Name < v.Fields[j].Name })
+		sort.Slice(r.fields, func(i, j int) bool { return r.fields[i].Name < r.fields[j].Name })
 	case "list":
-		v.Length, _ = s.client.Do(ctx, b.Llen().Key(key).Build()).AsInt64()
-		items, err := s.client.Do(ctx, b.Lrange().Key(key).Start(0).Stop(max-1).Build()).AsStrSlice()
-		if err != nil {
-			return v, err
-		}
-		for i, it := range items {
-			v.Fields = append(v.Fields, Field{Name: strconv.Itoa(i), Value: it})
+		for start := int64(0); start < v.Length && !r.done(); start += batch {
+			items, err := s.client.Do(ctx, b.Lrange().Key(key).Start(start).Stop(start+batch-1).Build()).AsStrSlice()
+			if err != nil {
+				return v, err
+			}
+			for i, it := range items {
+				if r.done() {
+					break
+				}
+				r.add(Field{Name: strconv.FormatInt(start+int64(i), 10), Value: it})
+			}
+			if int64(len(items)) < batch {
+				break
+			}
 		}
 	case "set":
-		v.Length, _ = s.client.Do(ctx, b.Scard().Key(key).Build()).AsInt64()
 		var cur uint64
-		for {
-			e, err := s.client.Do(ctx, b.Sscan().Key(key).Cursor(cur).Count(200).Build()).AsScanEntry()
+		for !r.done() {
+			e, err := s.client.Do(ctx, b.Sscan().Key(key).Cursor(cur).Count(batch).Build()).AsScanEntry()
 			if err != nil {
 				return v, err
 			}
 			for _, m := range e.Elements {
-				v.Fields = append(v.Fields, Field{Value: m})
+				if r.done() {
+					break
+				}
+				r.add(Field{Value: m})
 			}
-			cur = e.Cursor
-			if cur == 0 || int64(len(v.Fields)) >= max {
+			if cur = e.Cursor; cur == 0 {
 				break
 			}
 		}
-		sort.Slice(v.Fields, func(i, j int) bool { return v.Fields[i].Value < v.Fields[j].Value })
+		sort.Slice(r.fields, func(i, j int) bool { return r.fields[i].Value < r.fields[j].Value })
 	case "zset":
-		v.Length, _ = s.client.Do(ctx, b.Zcard().Key(key).Build()).AsInt64()
-		zs, err := s.client.Do(ctx, b.Zrange().Key(key).Min("0").Max(strconv.FormatInt(max-1, 10)).Withscores().Build()).AsZScores()
-		if err != nil {
-			return v, err
-		}
-		for _, z := range zs {
-			v.Fields = append(v.Fields, Field{Name: strconv.FormatFloat(z.Score, 'g', -1, 64), Value: z.Member})
+		for start := int64(0); start < v.Length && !r.done(); start += batch {
+			zs, err := s.client.Do(ctx, b.Zrange().Key(key).Min(strconv.FormatInt(start, 10)).Max(strconv.FormatInt(start+batch-1, 10)).Withscores().Build()).AsZScores()
+			if err != nil {
+				return v, err
+			}
+			for _, z := range zs {
+				if r.done() {
+					break
+				}
+				r.add(Field{Name: strconv.FormatFloat(z.Score, 'g', -1, 64), Value: z.Member})
+			}
+			if int64(len(zs)) < batch {
+				break
+			}
 		}
 	case "stream":
-		v.Length, _ = s.client.Do(ctx, b.Xlen().Key(key).Build()).AsInt64()
-		entries, err := s.client.Do(ctx, b.Xrevrange().Key(key).End("+").Start("-").Count(max).Build()).AsXRange()
-		if err != nil {
-			return v, err
-		}
-		for _, e := range entries {
-			names := make([]string, 0, len(e.FieldValues))
-			for f := range e.FieldValues {
-				names = append(names, f)
+		end := "+"
+		for !r.done() {
+			entries, err := s.client.Do(ctx, b.Xrevrange().Key(key).End(end).Start("-").Count(batch).Build()).AsXRange()
+			if err != nil {
+				return v, err
 			}
-			sort.Strings(names)
-			for _, f := range names {
-				v.Fields = append(v.Fields, Field{Name: e.ID + " " + f, Value: e.FieldValues[f]})
+			for _, e := range entries {
+				names := make([]string, 0, len(e.FieldValues))
+				for f := range e.FieldValues {
+					names = append(names, f)
+				}
+				sort.Strings(names)
+				for _, f := range names {
+					if r.done() {
+						break
+					}
+					r.add(Field{Name: e.ID + " " + f, Value: e.FieldValues[f]})
+				}
+				end = "(" + e.ID
+			}
+			if int64(len(entries)) < batch {
+				break
 			}
 		}
-	default:
-		return v, fmt.Errorf("unsupported type %q", typ)
 	}
-	if typ != "string" && v.Length > int64(len(v.Fields)) {
-		v.Truncated = true
-	}
-	if int64(len(v.Fields)) > max {
-		v.Fields = v.Fields[:max]
-		v.Truncated = true
+	v.Fields = r.fields
+	if typ == "stream" {
+		v.Truncated = r.done() // entries hold several fields, so counts don't compare
+	} else {
+		v.Truncated = v.Length > int64(len(v.Fields))
 	}
 	return v, nil
 }
+
+// elementReader accumulates collection elements up to a count and byte budget.
+type elementReader struct {
+	fields []Field
+	max    int
+	budget int
+	used   int
+}
+
+func (r *elementReader) add(f Field) {
+	r.fields = append(r.fields, f)
+	r.used += len(f.Name) + len(f.Value)
+}
+
+func (r *elementReader) done() bool { return len(r.fields) >= r.max || r.used >= r.budget }

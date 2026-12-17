@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"html/template"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -19,9 +20,15 @@ import (
 )
 
 const (
-	sessionCookie = "tvb_session"
-	loginCookie   = "tvb_login"
-	loginTTL      = 10 * time.Minute
+	// Purposes bound into sealed values (independent of cookie names).
+	sessionPurpose = "tvb_session"
+	loginPurpose   = "tvb_login"
+
+	loginTTL = 10 * time.Minute
+
+	// maxCookieBytes keeps cookies under the ~4 KB browsers accept, with room
+	// for the name and attributes.
+	maxCookieBytes = 3800
 )
 
 // Authenticator resolves the current user for a request.
@@ -54,23 +61,32 @@ type OIDCConfig struct {
 	ClientSecret string
 	// PublicURL is the externally visible base URL of this application, e.g.
 	// https://browser.example.com. The redirect URI is PublicURL + "/auth/callback".
-	PublicURL   string
-	Scopes      []string
-	GroupsClaim string
-	SessionTTL  time.Duration
-	SessionKey  []byte
+	PublicURL string
+	// AllowInsecureHTTP permits an http:// PublicURL (cookies are then not Secure).
+	AllowInsecureHTTP bool
+	Scopes            []string
+	GroupsClaim       string
+	SessionTTL        time.Duration
+	SessionKey        []byte
+	// RelevantGroups, if set, filters a user's groups before they are stored in
+	// the session cookie (e.g. to the groups an access policy mentions), keeping
+	// the cookie small for users who belong to many groups.
+	RelevantGroups func([]string) []string
 }
 
 // OIDC authenticates users against an OpenID Connect provider.
 type OIDC struct {
-	cfg        OIDCConfig
-	oauth      oauth2.Config
-	verifier   *oidc.IDTokenVerifier
-	provider   *oidc.Provider
-	codec      *Codec
-	secure     bool
-	endSession string
-	log        *slog.Logger
+	cfg           OIDCConfig
+	oauth         oauth2.Config
+	verifier      *oidc.IDTokenVerifier
+	provider      *oidc.Provider
+	codec         *Codec
+	secure        bool
+	publicOrigin  string
+	sessionCookie string
+	loginCookie   string
+	endSession    string
+	log           *slog.Logger
 }
 
 // NewOIDC performs provider discovery and returns a ready authenticator.
@@ -79,14 +95,18 @@ func NewOIDC(ctx context.Context, cfg OIDCConfig, log *slog.Logger) (*OIDC, erro
 		return nil, errors.New("OIDC needs issuer, client ID and public URL")
 	}
 	pub, err := url.Parse(cfg.PublicURL)
-	if err != nil || pub.Scheme == "" || pub.Host == "" {
+	if err != nil || pub.Host == "" || (pub.Scheme != "https" && pub.Scheme != "http") {
 		return nil, fmt.Errorf("invalid public URL %q", cfg.PublicURL)
+	}
+	secure := pub.Scheme == "https"
+	if !secure && !cfg.AllowInsecureHTTP {
+		return nil, fmt.Errorf("public URL %q is not https: session cookies would not be Secure (set the insecure-HTTP opt-out only for local testing)", cfg.PublicURL)
 	}
 	if cfg.GroupsClaim == "" {
 		cfg.GroupsClaim = "groups"
 	}
 	if cfg.SessionTTL <= 0 {
-		cfg.SessionTTL = 8 * time.Hour
+		cfg.SessionTTL = time.Hour
 	}
 	if len(cfg.Scopes) == 0 {
 		cfg.Scopes = []string{oidc.ScopeOpenID, "profile", "email"}
@@ -103,21 +123,31 @@ func NewOIDC(ctx context.Context, cfg OIDCConfig, log *slog.Logger) (*OIDC, erro
 		EndSession string `json:"end_session_endpoint"`
 	}
 	_ = provider.Claims(&meta)
+	// __Host- cookies must be Secure, host-only and Path=/; they cannot be set
+	// or overwritten by sibling subdomains.
+	prefix := ""
+	if secure {
+		prefix = "__Host-"
+	}
+	base := strings.TrimRight(cfg.PublicURL, "/")
 	a := &OIDC{
 		cfg: cfg,
 		oauth: oauth2.Config{
 			ClientID:     cfg.ClientID,
 			ClientSecret: cfg.ClientSecret,
 			Endpoint:     provider.Endpoint(),
-			RedirectURL:  strings.TrimRight(cfg.PublicURL, "/") + "/auth/callback",
+			RedirectURL:  base + "/auth/callback",
 			Scopes:       cfg.Scopes,
 		},
-		verifier:   provider.Verifier(&oidc.Config{ClientID: cfg.ClientID}),
-		provider:   provider,
-		codec:      codec,
-		secure:     pub.Scheme == "https",
-		endSession: meta.EndSession,
-		log:        log,
+		verifier:      provider.Verifier(&oidc.Config{ClientID: cfg.ClientID}),
+		provider:      provider,
+		codec:         codec,
+		secure:        secure,
+		publicOrigin:  pub.Scheme + "://" + pub.Host,
+		sessionCookie: prefix + "tvb_session",
+		loginCookie:   prefix + "tvb_login",
+		endSession:    meta.EndSession,
+		log:           log,
 	}
 	return a, nil
 }
@@ -138,15 +168,16 @@ func (a *OIDC) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /auth/login", a.login)
 	mux.HandleFunc("GET /auth/callback", a.callback)
 	mux.HandleFunc("POST /auth/logout", a.logout)
+	mux.HandleFunc("GET /auth/signed-out", a.signedOut)
 }
 
 func (a *OIDC) User(r *http.Request) (User, bool) {
-	c, err := r.Cookie(sessionCookie)
+	c, err := r.Cookie(a.sessionCookie)
 	if err != nil {
 		return User{}, false
 	}
 	var u User
-	if err := a.codec.Open(sessionCookie, c.Value, &u); err != nil || time.Now().After(u.Expires) {
+	if err := a.codec.Open(sessionPurpose, c.Value, &u); err != nil || time.Now().After(u.Expires) {
 		return User{}, false
 	}
 	return u, true
@@ -160,28 +191,29 @@ func (a *OIDC) login(w http.ResponseWriter, r *http.Request) {
 		Next:     safeNext(r.URL.Query().Get("next")),
 		Expires:  time.Now().Add(loginTTL),
 	}
-	v, err := a.codec.Seal(loginCookie, st)
+	v, err := a.codec.Seal(loginPurpose, st)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	a.setCookie(w, loginCookie, v, loginTTL)
+	a.setCookie(w, a.loginCookie, v, loginTTL)
 	http.Redirect(w, r, a.oauth.AuthCodeURL(st.State, oidc.Nonce(st.Nonce), oauth2.S256ChallengeOption(st.Verifier)), http.StatusFound)
 }
 
 func (a *OIDC) callback(w http.ResponseWriter, r *http.Request) {
 	fail := func(reason string, err error) {
-		a.log.Warn("login failed", "event", "login_failed", "reason", reason, "err", err, "remote", r.RemoteAddr)
+		a.log.Warn("login failed", "event", "login_failed", "reason", reason, "err", err,
+			"remote", r.RemoteAddr, "forwarded_for", r.Header.Get("X-Forwarded-For"))
 		http.Error(w, "login failed: "+reason, http.StatusUnauthorized)
 	}
-	c, err := r.Cookie(loginCookie)
+	c, err := r.Cookie(a.loginCookie)
 	if err != nil {
 		fail("no login in progress", err)
 		return
 	}
-	a.clearCookie(w, loginCookie)
+	a.clearCookie(w, a.loginCookie)
 	var st loginState
-	if err := a.codec.Open(loginCookie, c.Value, &st); err != nil || time.Now().After(st.Expires) {
+	if err := a.codec.Open(loginPurpose, c.Value, &st); err != nil || time.Now().After(st.Expires) {
 		fail("login expired", err)
 		return
 	}
@@ -221,6 +253,11 @@ func (a *OIDC) callback(w http.ResponseWriter, r *http.Request) {
 	if _, present := claims[a.cfg.GroupsClaim]; !present {
 		// Some providers only release groups from the userinfo endpoint.
 		if ui, err := a.provider.UserInfo(r.Context(), oauth2.StaticTokenSource(tok)); err == nil {
+			// OIDC Core 5.3.2: userinfo must describe the same subject.
+			if ui.Subject != idt.Subject {
+				fail("userinfo subject mismatch", nil)
+				return
+			}
 			var extra map[string]any
 			if ui.Claims(&extra) == nil {
 				for k, v := range extra {
@@ -231,33 +268,81 @@ func (a *OIDC) callback(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	groups := stringList(claims[a.cfg.GroupsClaim])
+	if a.cfg.RelevantGroups != nil {
+		groups = a.cfg.RelevantGroups(groups)
+	}
 	u := User{
 		Subject: idt.Subject,
 		Name:    firstString(claims, "preferred_username", "name"),
 		Email:   firstString(claims, "email"),
-		Groups:  stringList(claims[a.cfg.GroupsClaim]),
+		Groups:  groups,
 		Expires: time.Now().Add(a.cfg.SessionTTL),
 	}
-	v, err := a.codec.Seal(sessionCookie, u)
+	v, err := a.codec.Seal(sessionPurpose, u)
 	if err != nil {
 		fail("session", err)
 		return
 	}
-	a.setCookie(w, sessionCookie, v, a.cfg.SessionTTL)
-	a.log.Info("login", "event", "login", "user", u.Display(), "sub", u.Subject, "groups", u.Groups)
+	if len(v) > maxCookieBytes {
+		fail("session too large for a cookie", fmt.Errorf("%d bytes for %d groups", len(v), len(u.Groups)))
+		return
+	}
+	a.setCookie(w, a.sessionCookie, v, a.cfg.SessionTTL)
+	a.log.Info("login", "event", "login", "user", u.Display(), "sub", u.Subject, "groups", u.Groups,
+		"remote", r.RemoteAddr, "forwarded_for", r.Header.Get("X-Forwarded-For"))
 	http.Redirect(w, r, st.Next, http.StatusFound)
 }
 
+// logout clears the local session. Sessions are stateless, so a copy of the
+// cookie stays valid until it expires (see SessionTTL).
 func (a *OIDC) logout(w http.ResponseWriter, r *http.Request) {
+	if !a.sameOrigin(r) {
+		http.Error(w, "cross-site request refused", http.StatusForbidden)
+		return
+	}
 	if u, ok := a.User(r); ok {
 		a.log.Info("logout", "event", "logout", "user", u.Display())
 	}
-	a.clearCookie(w, sessionCookie)
-	target := "/"
+	a.clearCookie(w, a.sessionCookie)
+	http.Redirect(w, r, "/auth/signed-out", http.StatusSeeOther)
+}
+
+var signedOutPage = template.Must(template.New("").Parse(`<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+{{if .}}<meta http-equiv="refresh" content="0;url={{.}}">{{end}}
+<title>Signed out</title><link rel="stylesheet" href="/static/style.css"></head>
+<body><main><h1>Signed out</h1>
+{{if .}}<p><a href="{{.}}">Continue to sign out of your identity provider</a></p>{{end}}
+<p><a href="/">Sign in again</a></p></main></body></html>`))
+
+// signedOut continues to the provider's end-session endpoint. It is a separate
+// GET page (rather than a redirect from the logout POST) so that a strict CSP
+// form-action does not block the cross-origin hop.
+func (a *OIDC) signedOut(w http.ResponseWriter, r *http.Request) {
+	target := ""
 	if a.endSession != "" {
-		target = a.endSession
+		if u, err := url.Parse(a.endSession); err == nil {
+			q := u.Query()
+			q.Set("client_id", a.cfg.ClientID)
+			q.Set("post_logout_redirect_uri", strings.TrimRight(a.cfg.PublicURL, "/")+"/")
+			u.RawQuery = q.Encode()
+			target = u.String()
+		}
 	}
-	http.Redirect(w, r, target, http.StatusSeeOther)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = signedOutPage.Execute(w, template.URL(target))
+}
+
+// sameOrigin rejects cross-site form posts using Fetch Metadata and Origin.
+func (a *OIDC) sameOrigin(r *http.Request) bool {
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" {
+		return false
+	}
+	if origin := r.Header.Get("Origin"); origin != "" && origin != a.publicOrigin {
+		return false
+	}
+	return true
 }
 
 func (a *OIDC) setCookie(w http.ResponseWriter, name, value string, ttl time.Duration) {
@@ -274,12 +359,30 @@ func (a *OIDC) clearCookie(w http.ResponseWriter, name string) {
 	})
 }
 
-// safeNext only allows local absolute paths, preventing open redirects.
+// safeNext only allows local paths, preventing open redirects. It rejects any
+// control character, backslash or scheme/host, and rebuilds the target from
+// the parsed path and query.
 func safeNext(next string) string {
-	if next == "" || !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") || strings.HasPrefix(next, `/\`) {
+	if next == "" {
 		return "/"
 	}
-	return next
+	for i := 0; i < len(next); i++ {
+		if c := next[i]; c < 0x20 || c == 0x7f || c == '\\' {
+			return "/"
+		}
+	}
+	u, err := url.Parse(next)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.Opaque != "" || u.User != nil {
+		return "/"
+	}
+	p := u.EscapedPath()
+	if !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
+		return "/"
+	}
+	if u.RawQuery != "" {
+		p += "?" + u.RawQuery
+	}
+	return p
 }
 
 func randomString() string {

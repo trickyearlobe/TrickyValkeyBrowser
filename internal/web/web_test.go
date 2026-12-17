@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 )
 
 type fakeStore struct {
+	err   error
 	data  map[string]string
 	gets  []string
 	scans []string
@@ -37,6 +39,9 @@ func (f *fakeStore) Scan(_ context.Context, match string, _ uint64, _ int, keep 
 
 func (f *fakeStore) Get(_ context.Context, k string) (store.Value, error) {
 	f.gets = append(f.gets, k)
+	if f.err != nil {
+		return store.Value{}, f.err
+	}
 	v, ok := f.data[k]
 	if !ok {
 		return store.Value{}, store.ErrNotFound
@@ -161,3 +166,15 @@ type noUser struct{}
 func (noUser) User(*http.Request) (auth.User, bool) { return auth.User{}, false }
 func (noUser) Register(*http.ServeMux)              {}
 func (noUser) LoginURL(next string) string          { return "/auth/login?next=" + next }
+
+func TestErrorsAreGeneric(t *testing.T) {
+	s, fs := newTestServer(t, []string{"orders-team"})
+	fs.err = errors.New("NOPERM User browser has no permissions to run the 'get' command")
+	rec, body := do(s, "/key?k=orders:1")
+	if rec.Code != http.StatusBadGateway || strings.Contains(body, "NOPERM") || strings.Contains(body, "browser") && strings.Contains(body, "permissions") {
+		t.Fatalf("internal error text leaked: %d %s", rec.Code, body)
+	}
+	if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "form-action 'self'") {
+		t.Error("CSP must restrict form-action")
+	}
+}

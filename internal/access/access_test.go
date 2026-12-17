@@ -66,3 +66,11 @@ func TestParseErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestRelevant(t *testing.T) {
+	p, _ := Parse("admins=*;orders-team=orders:*")
+	got := p.Relevant([]string{"x", "orders-team", "y", "admins"})
+	if !reflect.DeepEqual(got, []string{"orders-team", "admins"}) {
+		t.Fatalf("got %v", got)
+	}
+}

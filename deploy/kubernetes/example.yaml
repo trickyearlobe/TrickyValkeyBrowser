@@ -5,7 +5,7 @@
 #     --from-literal=oidc-client-secret=... \
 #     --from-literal=session-key="$(openssl rand -base64 48)"
 #
-# Pin the image by digest in production.
+# Pin the image by digest in production (see the README for verifying its signature).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -26,12 +26,12 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: browser
-          image: docker.io/trickyearlobe/trickyvalkeybrowser:0.1.0
+          image: ghcr.io/trickyearlobe/trickyvalkeybrowser:0.1.0
           ports:
             - { name: http, containerPort: 8080 }
           env:
             - { name: TVB_PUBLIC_URL, value: "https://keys.example.com" }
-            - { name: TVB_OIDC_ISSUER, value: "https://sso.example.com/application/o/keys/" }
+            - { name: TVB_OIDC_ISSUER, value: "https://idp.example.com" }
             - { name: TVB_OIDC_CLIENT_ID, value: "trickyvalkeybrowser" }
             - { name: TVB_OIDC_CLIENT_SECRET_FILE, value: /secrets/oidc-client-secret }
             - { name: TVB_SESSION_KEY_FILE, value: /secrets/session-key }
@@ -39,6 +39,7 @@ spec:
             - { name: TVB_VALKEY_USERNAME, value: "browser" }
             - { name: TVB_VALKEY_PASSWORD_FILE, value: /secrets/valkey-password }
             - { name: TVB_ACCESS, value: "platform-admins=*;orders-team=orders:*" }
+            - { name: GOMEMLIMIT, value: "100MiB" }
           readinessProbe:
             httpGet: { path: /readyz, port: http }
           livenessProbe:

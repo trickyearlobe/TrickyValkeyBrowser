@@ -81,3 +81,51 @@ func TestStoreIntegration(t *testing.T) {
 		t.Fatalf("missing: %v", err)
 	}
 }
+
+// Large collection elements must not be read whole into memory.
+func TestStoreLargeCollections(t *testing.T) {
+	addr := os.Getenv("TVB_TEST_VALKEY_ADDR")
+	if addr == "" {
+		t.Skip("TVB_TEST_VALKEY_ADDR not set")
+	}
+	ctx := context.Background()
+	admin, err := valkey.NewClient(valkey.ClientOption{InitAddress: []string{addr}, DisableCache: true, ForceSingleClient: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	b := admin.B()
+	big := strings.Repeat("z", 3<<20)
+	for i := 0; i < 5; i++ {
+		if err := admin.Do(ctx, b.Rpush().Key("tvbtest:biglist").Element(big).Build()).Error(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 6; i++ {
+		if err := admin.Do(ctx, b.Rpush().Key("tvbtest:medlist").Element(strings.Repeat("m", 400<<10)).Build()).Error(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { admin.Do(context.Background(), b.Del().Key("tvbtest:biglist", "tvbtest:medlist").Build()) })
+
+	s, err := New(Options{Addr: addr}, DefaultLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	v, err := s.Get(ctx, "tvbtest:biglist")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !v.TooLarge || len(v.Fields) != 0 || v.Length != 5 || v.Memory < 15<<20 {
+		t.Fatalf("15 MiB list should be refused: tooLarge=%v fields=%d len=%d mem=%d", v.TooLarge, len(v.Fields), v.Length, v.Memory)
+	}
+	// 2.4 MiB list: under the size gate, but the 1 MiB budget stops reading early.
+	v, err = s.Get(ctx, "tvbtest:medlist")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.TooLarge || !v.Truncated || len(v.Fields) >= 6 || len(v.Fields) == 0 {
+		t.Fatalf("budget should stop the read: tooLarge=%v truncated=%v fields=%d", v.TooLarge, v.Truncated, len(v.Fields))
+	}
+}

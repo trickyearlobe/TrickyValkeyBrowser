@@ -41,7 +41,12 @@ type Server struct {
 	pageSize int
 	tmpl     *template.Template
 	mux      *http.ServeMux
+	// scans limits concurrent key scans so the browser cannot load the server heavily.
+	scans chan struct{}
 }
+
+// MaxConcurrentScans bounds simultaneous SCAN-based page loads across all users.
+const MaxConcurrentScans = 4
 
 // Config configures a Server.
 type Config struct {
@@ -55,7 +60,8 @@ type Config struct {
 
 // New builds the server.
 func New(cfg Config) (*Server, error) {
-	s := &Server{title: cfg.Title, auth: cfg.Auth, policy: cfg.Policy, store: cfg.Store, log: cfg.Log, pageSize: cfg.PageSize}
+	s := &Server{title: cfg.Title, auth: cfg.Auth, policy: cfg.Policy, store: cfg.Store, log: cfg.Log, pageSize: cfg.PageSize,
+		scans: make(chan struct{}, MaxConcurrentScans)}
 	if s.title == "" {
 		s.title = "TrickyValkeyBrowser"
 	}
@@ -90,7 +96,7 @@ func New(cfg Config) (*Server, error) {
 // ServeHTTP adds security headers to every response.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
-	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Referrer-Policy", "no-referrer")
@@ -166,12 +172,21 @@ func (s *Server) keys(w http.ResponseWriter, r *http.Request, u auth.User, patte
 	}
 	search := q.Get("q")
 	cursor, _ := strconv.ParseUint(q.Get("cursor"), 10, 64)
+	select {
+	case s.scans <- struct{}{}:
+		defer func() { <-s.scans }()
+	case <-time.After(5 * time.Second):
+		s.page(w, http.StatusServiceUnavailable, "error", u, patterns, "The server is busy listing keys for other people. Try again in a moment.")
+		return
+	case <-r.Context().Done():
+		return
+	}
 	page, err := s.store.Scan(r.Context(), access.ServerPattern(pattern), cursor, s.pageSize, func(k string) bool {
 		return access.Allowed(patterns, k) && strings.Contains(k, search)
 	})
 	if err != nil {
 		s.log.Error("scan", "user", u.Display(), "pattern", pattern, "err", err)
-		s.page(w, http.StatusBadGateway, "error", u, patterns, "Could not list keys: "+err.Error())
+		s.page(w, http.StatusBadGateway, "error", u, patterns, "Could not list keys. The error has been logged.")
 		return
 	}
 	s.log.Info("list keys", "event", "list_keys", "user", u.Display(), "pattern", pattern, "q", search, "returned", len(page.Keys))
@@ -209,7 +224,7 @@ func (s *Server) key(w http.ResponseWriter, r *http.Request, u auth.User, patter
 	}
 	if err != nil {
 		s.log.Error("get", "user", u.Display(), "key", k, "err", err)
-		s.page(w, http.StatusBadGateway, "error", u, patterns, "Could not read key: "+err.Error())
+		s.page(w, http.StatusBadGateway, "error", u, patterns, "Could not read this key. The error has been logged.")
 		return
 	}
 	s.log.Info("view key", "event", "view_key", "user", u.Display(), "key", k, "type", v.Type)

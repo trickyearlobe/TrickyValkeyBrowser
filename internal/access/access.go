@@ -85,6 +85,22 @@ func (p Policy) PatternsFor(groups []string) []string {
 	return out
 }
 
+// Relevant filters groups down to those the policy mentions. Storing only these
+// keeps session cookies small for users who belong to many groups.
+func (p Policy) Relevant(groups []string) []string {
+	named := map[string]bool{}
+	for _, r := range p.Rules {
+		named[r.Group] = true
+	}
+	var out []string
+	for _, g := range groups {
+		if named[g] {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
 // Allowed reports whether key matches any of patterns.
 func Allowed(patterns []string, key string) bool {
 	for _, pat := range patterns {

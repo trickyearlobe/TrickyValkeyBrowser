@@ -8,12 +8,13 @@
   <dt>Memory</dt><dd>{{bytes .V.Memory}}</dd>
   <dt>{{if eq .V.Type "string"}}Size{{else}}Elements{{end}}</dt><dd>{{if eq .V.Type "string"}}{{bytes .V.Length}}{{else}}{{.V.Length}}{{end}}</dd>
 </dl>
-{{if .V.Truncated}}<p class="warn">Showing the first part of this value only.</p>{{end}}
+{{if .V.TooLarge}}<p class="warn">This collection is too large to display ({{bytes .V.Memory}}). Only its details are shown.</p>
+{{else if or .V.Truncated .Rendered.Truncated}}<p class="warn">Showing the first part of this value only.</p>{{end}}
 {{if eq .V.Type "string"}}
   <p class="format">Shown as {{.Rendered.Kind}}.
   {{if or .Rendered.HasTypeHints .StripHints}}<a href="{{.ToggleURL}}">{{if .StripHints}}Show Jackson type hints{{else}}Hide Jackson type hints{{end}}</a>{{end}}</p>
   <pre class="value">{{.Rendered.Text}}</pre>
-{{else}}
+{{else if not .V.TooLarge}}
   <table class="fields">
     <thead><tr>{{if ne .V.Type "set"}}<th scope="col">{{if eq .V.Type "hash"}}Field{{else if eq .V.Type "zset"}}Score{{else if eq .V.Type "list"}}Index{{else}}Entry{{end}}</th>{{end}}<th scope="col">Value</th></tr></thead>
     <tbody>

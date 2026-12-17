@@ -13,6 +13,9 @@ A small, **read-only** web UI for browsing keys and values in [Valkey](https://v
 - Every key view is written to the log as a structured audit event.
 - There is no code path that writes to Valkey. Pair it with a read-only ACL user (below)
   for defence in depth.
+- Treats stored data as untrusted: output size, JSON nesting and collection reads are
+  bounded, and invisible or direction-changing characters in keys and values are shown
+  as escapes.
 - Single static binary, no JavaScript, strict Content-Security-Policy, nothing written
   to disk.
 
@@ -26,6 +29,22 @@ make run-local            # http://127.0.0.1:8080, everyone sees every key
 `TVB_AUTH=none` is for local use only: anyone who can reach the server gets the
 `*` group's access.
 
+## Image
+
+```
+ghcr.io/trickyearlobe/trickyvalkeybrowser:<version>
+```
+
+Multi-arch (amd64, arm64), with SBOM and provenance attestations. The image index and
+each platform image are signed with cosign (keyless). Verify before use, and deploy by
+digest:
+
+```sh
+cosign verify ghcr.io/trickyearlobe/trickyvalkeybrowser:<version> \
+  --certificate-identity-regexp '^https://github.com/trickyearlobe/TrickyValkeyBrowser/\.github/workflows/release\.yaml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
 ## Configuration
 
 All configuration is by environment variable. Any variable marked *secret* can instead
@@ -36,14 +55,15 @@ be read from a file named by the same variable with a `_FILE` suffix
 |---|---|---|
 | `TVB_ACCESS` | *(required)* | Access policy, see below |
 | `TVB_AUTH` | `oidc` | `oidc` or `none` |
-| `TVB_PUBLIC_URL` | | External base URL, e.g. `https://keys.example.com`. Redirect URI is `<this>/auth/callback` |
+| `TVB_PUBLIC_URL` | | External base URL, e.g. `https://keys.example.com`. Must be https. Redirect URI is `<this>/auth/callback` |
+| `TVB_ALLOW_INSECURE_HTTP` | `false` | Allow an `http://` public URL (cookies lose `Secure`). Local testing only |
 | `TVB_OIDC_ISSUER` | | Issuer URL (discovery is used) |
 | `TVB_OIDC_CLIENT_ID` | | Client ID |
 | `TVB_OIDC_CLIENT_SECRET` | | *secret*. Client secret (omit for public clients) |
 | `TVB_OIDC_SCOPES` | `openid profile email` | Space or comma separated |
 | `TVB_OIDC_GROUPS_CLAIM` | `groups` | Claim holding the user's groups (ID token, else userinfo) |
 | `TVB_SESSION_KEY` | | *secret*. At least 32 random bytes; encrypts session cookies |
-| `TVB_SESSION_TTL` | `8h` | Session lifetime |
+| `TVB_SESSION_TTL` | `1h` | Session lifetime (see *Sessions and sign-out*) |
 | `TVB_VALKEY_ADDR` | `localhost:6379` | Server address |
 | `TVB_VALKEY_USERNAME` | | ACL user |
 | `TVB_VALKEY_PASSWORD` | | *secret* |
@@ -72,18 +92,33 @@ TVB_ACCESS='platform-admins=*;orders-team=orders:*,cart:*;*=public:*'
   character is literal, including `[`, `]` and `\`.
 - A user sees the union of the patterns of all their groups. Keys are checked against
   those patterns before anything is read, so a key outside them is never fetched.
+- Only groups named in the policy are kept in the session, so users who belong to many
+  groups still fit in a cookie.
+
+### Limits
+
+- String values: the first `TVB_MAX_VALUE_BYTES` bytes are read.
+- Collections: up to 500 elements and about 1 MiB are read, in batches. A collection
+  whose `MEMORY USAGE` exceeds 8 MiB is not read at all; only its details are shown.
+- Rendering: JSON nested deeper than 64 levels is shown as text, and any rendered value
+  is capped at 1 MiB.
+- At most 4 key listings run at once across all users; each scans a bounded number of
+  keys.
+
+Set `GOMEMLIMIT` (e.g. to ~80% of the container memory limit) in production.
 
 ## Read-only ACL user
 
-Create a dedicated user that can read keys but not change anything:
+Create a dedicated user limited to exactly the commands the browser uses:
 
 ```
-ACL SETUSER browser on >CHANGE-ME resetkeys %R~* resetchannels -@all +@read +@connection +@keyspace -@write -@dangerous +info +scan +memory|usage
+ACL SETUSER browser on >CHANGE-ME resetkeys %R~* resetchannels -@all +ping +hello +auth +client|setname +client|setinfo +select +scan +type +pttl +memory|usage +strlen +getrange +hlen +hscan +llen +lrange +scard +sscan +zcard +zrange +xlen +xrevrange
 ```
 
-`%R~*` grants read access to all keys. Narrow it (e.g. `%R~orders:*`) if the browser
-itself should only ever reach part of the keyspace. The browser connects without
-client-side caching or cluster discovery, so no other commands are needed.
+`%R~*` grants read access to all keys; narrow it (e.g. `%R~orders:*`) to limit which
+values the browser can read. Note that `SCAN` is not filtered by key permissions, so key
+*names* outside that pattern can still be listed by the server; the browser's own access
+policy is what hides them from users.
 
 ## Identity provider setup
 
@@ -92,8 +127,15 @@ Register a confidential OIDC client:
 - Redirect URI: `https://<your host>/auth/callback`
 - Grant type: authorization code (PKCE S256 is always used)
 - Make sure the groups claim is released (often via the `profile` or a `groups` scope)
-- Optional: allow `https://<your host>/` as a post-logout redirect. Sign-out clears the
-  local session and then goes to the provider's `end_session_endpoint` if it has one.
+- Post-logout redirect URI: `https://<your host>/`
+
+## Sessions and sign-out
+
+Sessions are stateless encrypted cookies (`__Host-tvb_session` over https). Signing out
+deletes the cookie and then sends the browser to the provider's `end_session_endpoint`
+(with `client_id` and `post_logout_redirect_uri`), if it advertises one. A copied
+cookie stays valid until it expires, and group changes at the provider take effect at
+the next sign-in, so keep `TVB_SESSION_TTL` short.
 
 ## Kubernetes
 
@@ -104,12 +146,13 @@ with a read-only root filesystem.
 ## Security notes
 
 - Values can contain sensitive data. Grant patterns narrowly and keep sessions short.
-- Session and login-state cookies are AES-256-GCM encrypted, `HttpOnly`,
-  `SameSite=Lax`, and `Secure` when `TVB_PUBLIC_URL` is https.
+- Cookies are AES-256-GCM encrypted, `HttpOnly`, `SameSite=Lax`, `Secure` and
+  `__Host-` prefixed. Sign-out refuses cross-site requests.
 - Responses are `Cache-Control: no-store` and `Referrer-Policy: no-referrer`, since key
-  names appear in URLs.
-- Audit events (`login`, `logout`, `list_keys`, `view_key`, `denied`) are logged as JSON
-  to stdout.
+  names appear in URLs. The CSP allows no scripts and restricts forms and framing.
+- Errors from Valkey are logged, not shown to users.
+- Audit events (`login`, `login_failed`, `logout`, `list_keys`, `view_key`, `denied`) are
+  logged as JSON to stdout, including `X-Forwarded-For` for logins.
 
 ## Development
 
@@ -119,8 +162,9 @@ make test-integration   # needs a disposable Valkey on localhost:6379
 make build
 ```
 
-Releases: pushing a `v*` tag builds a multi-arch image, pushes it to Docker Hub and
-signs it with cosign (keyless).
+Releases: pushing a `v*` tag on a commit that is on `main` runs the tests and
+govulncheck, then builds, pushes and signs the image. Pre-release tags (containing
+`-`) do not move `latest`.
 
 ## Licence
 

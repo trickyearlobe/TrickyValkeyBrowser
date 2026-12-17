@@ -1,5 +1,5 @@
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-IMAGE   ?= docker.io/trickyearlobe/trickyvalkeybrowser
+IMAGE   ?= ghcr.io/trickyearlobe/trickyvalkeybrowser
 
 .PHONY: build test test-integration vet fmt-check run-local image
 

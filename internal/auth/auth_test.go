@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -30,6 +31,10 @@ type fakeProvider struct {
 	groups   []string
 	// tamper, when set, mutates the ID token claims before signing.
 	tamper func(map[string]any)
+	// groupsViaUserinfo moves the groups claim from the ID token to /userinfo,
+	// which reports userinfoSub as its subject.
+	groupsViaUserinfo bool
+	userinfoSub       string
 
 	mu    sync.Mutex
 	codes map[string]pending
@@ -55,6 +60,7 @@ func newFakeProvider(t *testing.T) *fakeProvider {
 			"issuer":                                iss,
 			"authorization_endpoint":                iss + "/authorize",
 			"token_endpoint":                        iss + "/token",
+			"userinfo_endpoint":                     iss + "/userinfo",
 			"jwks_uri":                              iss + "/jwks",
 			"end_session_endpoint":                  iss + "/logout",
 			"id_token_signing_alg_values_supported": []string{"RS256"},
@@ -62,6 +68,10 @@ func newFakeProvider(t *testing.T) *fakeProvider {
 	})
 	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey, KeyID: "k1", Algorithm: "RS256", Use: "sig"}}})
+	})
+	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"sub": p.userinfoSub, "groups": p.groups})
 	})
 	mux.HandleFunc("/authorize", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
@@ -98,6 +108,9 @@ func newFakeProvider(t *testing.T) *fakeProvider {
 			"iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(),
 			"email": "dev@example.com", "groups": p.groups,
 		}
+		if p.groupsViaUserinfo {
+			delete(claims, "groups")
+		}
 		if p.tamper != nil {
 			p.tamper(claims)
 		}
@@ -110,15 +123,19 @@ func newFakeProvider(t *testing.T) *fakeProvider {
 }
 
 // app wires an OIDC authenticator into a test server with one protected page.
-func newApp(t *testing.T, p *fakeProvider) (*httptest.Server, *OIDC) {
+func newApp(t *testing.T, p *fakeProvider, mods ...func(*OIDCConfig)) (*httptest.Server, *OIDC) {
 	t.Helper()
 	mux := http.NewServeMux()
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	a, err := NewOIDC(context.Background(), OIDCConfig{
+	cfg := OIDCConfig{
 		Issuer: p.srv.URL, ClientID: p.clientID, ClientSecret: "s3cret", PublicURL: srv.URL,
-		SessionKey: []byte(strings.Repeat("k", 32)),
-	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		AllowInsecureHTTP: true, SessionKey: []byte(strings.Repeat("k", 32)),
+	}
+	for _, m := range mods {
+		m(&cfg)
+	}
+	a, err := NewOIDC(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,15 +179,21 @@ func TestLoginFlow(t *testing.T) {
 	if code, body = get(t, c, srv.URL+"/protected"); code != 200 || !strings.HasPrefix(body, "hello ") {
 		t.Fatalf("second request: %d %q", code, body)
 	}
-	// Logout clears the session and redirects to the provider's end-session endpoint.
+	// Logout clears the session, then a signed-out page continues to the provider.
 	nc := &http.Client{Jar: c.Jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := nc.Post(srv.URL+"/auth/logout", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if loc := resp.Header.Get("Location"); loc != p.srv.URL+"/logout" {
+	if loc := resp.Header.Get("Location"); loc != "/auth/signed-out" {
 		t.Fatalf("logout location %q", loc)
+	}
+	_, page := get(t, nc, srv.URL+"/auth/signed-out")
+	for _, want := range []string{p.srv.URL + "/logout?", "client_id=tvb", "post_logout_redirect_uri=" + url.QueryEscape(srv.URL+"/")} {
+		if !strings.Contains(strings.ReplaceAll(page, "&amp;", "&"), want) {
+			t.Fatalf("signed-out page missing %q:\n%s", want, page)
+		}
 	}
 	resp, err = nc.Get(srv.URL + "/protected")
 	if err != nil {
@@ -179,6 +202,79 @@ func TestLoginFlow(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusFound {
 		t.Fatalf("after logout want redirect to login, got %d", resp.StatusCode)
+	}
+}
+
+func TestCrossSiteLogoutRefused(t *testing.T) {
+	p := newFakeProvider(t)
+	srv, _ := newApp(t, p)
+	for name, hdr := range map[string][2]string{
+		"fetch metadata": {"Sec-Fetch-Site", "cross-site"},
+		"origin":         {"Origin", "https://evil.example"},
+	} {
+		req, _ := http.NewRequest("POST", srv.URL+"/auth/logout", nil)
+		req.Header.Set(hdr[0], hdr[1])
+		resp, err := http.DefaultTransport.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("%s: want 403, got %d", name, resp.StatusCode)
+		}
+	}
+}
+
+func TestGroupsFromUserinfo(t *testing.T) {
+	p := newFakeProvider(t)
+	p.groupsViaUserinfo, p.userinfoSub = true, "user-1"
+	srv, _ := newApp(t, p)
+	if code, body := get(t, browser(t), srv.URL+"/protected"); code != 200 || !strings.HasSuffix(body, "orders-team") {
+		t.Fatalf("got %d %q", code, body)
+	}
+	p2 := newFakeProvider(t)
+	p2.groupsViaUserinfo, p2.userinfoSub = true, "someone-else"
+	srv2, _ := newApp(t, p2)
+	if code, _ := get(t, browser(t), srv2.URL+"/protected"); code != http.StatusUnauthorized {
+		t.Fatalf("userinfo with a different sub must be rejected, got %d", code)
+	}
+}
+
+func TestManyGroups(t *testing.T) {
+	p := newFakeProvider(t)
+	for i := 0; i < 120; i++ {
+		p.groups = append(p.groups, fmt.Sprintf("%08x-1111-2222-3333-444455556666", i))
+	}
+	// Without filtering the cookie would be too big: refuse clearly instead of looping.
+	srv, _ := newApp(t, p)
+	if code, body := get(t, browser(t), srv.URL+"/protected"); code != http.StatusUnauthorized || !strings.Contains(body, "too large") {
+		t.Fatalf("want clear refusal, got %d %q", code, body)
+	}
+	// With the policy filter, only relevant groups are kept and login works.
+	srv2, _ := newApp(t, p, func(c *OIDCConfig) {
+		c.RelevantGroups = func(g []string) []string {
+			var out []string
+			for _, x := range g {
+				if x == "orders-team" {
+					out = append(out, x)
+				}
+			}
+			return out
+		}
+	})
+	if code, body := get(t, browser(t), srv2.URL+"/protected"); code != 200 || body != "hello dev@example.com orders-team" {
+		t.Fatalf("got %d %q", code, body)
+	}
+}
+
+func TestInsecurePublicURLRefused(t *testing.T) {
+	p := newFakeProvider(t)
+	_, err := NewOIDC(context.Background(), OIDCConfig{
+		Issuer: p.srv.URL, ClientID: "tvb", PublicURL: "http://keys.example.com",
+		SessionKey: []byte(strings.Repeat("k", 32)),
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err == nil || !strings.Contains(err.Error(), "not https") {
+		t.Fatalf("want refusal, got %v", err)
 	}
 }
 
@@ -224,22 +320,22 @@ func TestForgedSessionCookie(t *testing.T) {
 	p := newFakeProvider(t)
 	srv, a := newApp(t, p)
 	other, _ := NewCodec([]byte(strings.Repeat("x", 32)))
-	forged, _ := other.Seal(sessionCookie, User{Subject: "admin", Groups: []string{"admins"}, Expires: time.Now().Add(time.Hour)})
+	forged, _ := other.Seal(sessionPurpose, User{Subject: "admin", Groups: []string{"admins"}, Expires: time.Now().Add(time.Hour)})
 	req := httptest.NewRequest("GET", srv.URL+"/protected", nil)
-	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: forged})
+	req.AddCookie(&http.Cookie{Name: a.sessionCookie, Value: forged})
 	if _, ok := a.User(req); ok {
 		t.Fatal("session sealed with another key must be rejected")
 	}
 	// A login-state cookie must not be usable as a session (purpose binding).
-	own, _ := a.codec.Seal(loginCookie, User{Subject: "admin", Expires: time.Now().Add(time.Hour)})
+	own, _ := a.codec.Seal(loginPurpose, User{Subject: "admin", Expires: time.Now().Add(time.Hour)})
 	req = httptest.NewRequest("GET", srv.URL+"/protected", nil)
-	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: own})
+	req.AddCookie(&http.Cookie{Name: a.sessionCookie, Value: own})
 	if _, ok := a.User(req); ok {
 		t.Fatal("cookie sealed for another purpose must be rejected")
 	}
-	expired, _ := a.codec.Seal(sessionCookie, User{Subject: "u", Expires: time.Now().Add(-time.Minute)})
+	expired, _ := a.codec.Seal(sessionPurpose, User{Subject: "u", Expires: time.Now().Add(-time.Minute)})
 	req = httptest.NewRequest("GET", srv.URL+"/protected", nil)
-	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: expired})
+	req.AddCookie(&http.Cookie{Name: a.sessionCookie, Value: expired})
 	if _, ok := a.User(req); ok {
 		t.Fatal("expired session must be rejected")
 	}
@@ -253,6 +349,12 @@ func TestSafeNext(t *testing.T) {
 		`/\evil.example`:       "/",
 		"https://evil.example": "/",
 		"relative":             "/",
+		"/%09/evil.example":    "/%09/evil.example", // stays encoded: a local path
+		"/\t/evil.example":     "/",
+		"/\n/evil.example":     "/",
+		"/ok/\\evil":           "/",
+		"/keys?p=a%2Fb&q=1":    "/keys?p=a%2Fb&q=1",
+		"/a b":                 "/a%20b",
 	} {
 		if got := safeNext(in); got != want {
 			t.Errorf("safeNext(%q) = %q, want %q", in, got, want)
@@ -269,5 +371,30 @@ func TestStringList(t *testing.T) {
 	}
 	if got := stringList(nil); got != nil {
 		t.Errorf("got %v", got)
+	}
+}
+
+// The full login flow must never end on another site, whatever "next" says.
+func TestOpenRedirectThroughLogin(t *testing.T) {
+	p := newFakeProvider(t)
+	srv, _ := newApp(t, p)
+	for _, next := range []string{"/%09/evil.example/phish", "//evil.example", "/%5C%5Cevil.example", "https://evil.example", "/%0A/evil.example"} {
+		c := browser(t)
+		var last *http.Response
+		c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if req.URL.Host != "" && req.URL.Host != strings.TrimPrefix(srv.URL, "http://") && req.URL.Host != strings.TrimPrefix(p.srv.URL, "http://") {
+				return fmt.Errorf("redirected off-site to %s", req.URL)
+			}
+			last = req.Response
+			return nil
+		}
+		resp, err := c.Get(srv.URL + "/auth/login?next=" + next)
+		if err != nil {
+			t.Fatalf("next=%s: %v", next, err)
+		}
+		resp.Body.Close()
+		if loc := last.Header.Get("Location"); strings.ContainsAny(loc, "\t\n\\") || strings.HasPrefix(loc, "//") {
+			t.Fatalf("next=%s: unsafe final Location %q", next, loc)
+		}
 	}
 }
