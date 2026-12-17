@@ -1,0 +1,82 @@
+name: release
+
+# Push a semver tag (e.g. v0.1.0) to publish a signed multi-arch image to Docker Hub.
+# Needs repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (a Docker Hub
+# access token with read/write scope). Optional repository variable
+# DOCKERHUB_NAMESPACE (defaults to trickyearlobe).
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # GitHub Release
+  id-token: write # cosign keyless signing
+
+env:
+  IMAGE: docker.io/${{ vars.DOCKERHUB_NAMESPACE || 'trickyearlobe' }}/trickyvalkeybrowser
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    services:
+      valkey:
+        image: valkey/valkey:9-alpine
+        ports: ["6379:6379"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Test
+        env:
+          TVB_TEST_VALKEY_ADDR: localhost:6379
+        run: make test
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+      - name: Build & push (multi-arch, provenance + SBOM)
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ github.ref_name }}
+          provenance: true
+          sbom: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign image (keyless)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" --generate-notes \
+            --notes "Image: \`${IMAGE}:${GITHUB_REF_NAME#v}\` (digest \`${DIGEST}\`), signed with cosign (keyless)."

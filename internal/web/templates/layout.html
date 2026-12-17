@@ -1,0 +1,24 @@
+{{define "head"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}}</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <a class="brand" href="/">{{.Title}}</a>
+  <span class="ro" title="This tool cannot change data">Read-only</span>
+  <nav>
+    <span class="user">{{.User.Display}}</span>
+    {{if .CanLogout}}<form method="post" action="/auth/logout"><button type="submit">Sign out</button></form>{{end}}
+  </nav>
+</header>
+<main>
+{{end}}
+{{define "foot"}}
+</main>
+</body>
+</html>
+{{end}}

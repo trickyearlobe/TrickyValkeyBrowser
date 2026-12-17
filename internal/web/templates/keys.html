@@ -1,0 +1,19 @@
+{{template "head" .}}
+{{with .Data}}
+<p class="crumbs"><a href="/">Patterns</a> / <code>{{.Pattern}}</code></p>
+<form class="search" method="get" action="/keys">
+  <input type="hidden" name="p" value="{{.Pattern}}">
+  <label>Key contains <input type="search" name="q" value="{{.Query}}"></label>
+  <button type="submit">Search</button>
+</form>
+<h1>{{len .Keys}} key{{if ne (len .Keys) 1}}s{{end}}{{if .Query}} containing <q>{{.Query}}</q>{{end}}</h1>
+{{if .Keys}}
+<ul class="keys">
+{{range .Keys}}<li><a href="{{keyURL .}}">{{key .}}</a></li>
+{{end}}
+</ul>
+{{else}}<p>No matching keys on this page of the scan.</p>{{end}}
+<p class="scan">Scanned {{.Scanned}} key names on this page.
+{{if .Next}}<a class="button" href="{{.Next}}">Continue scanning</a>{{else}}Scan complete.{{end}}</p>
+{{end}}
+{{template "foot" .}}

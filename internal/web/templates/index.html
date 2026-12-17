@@ -1,0 +1,16 @@
+{{template "head" .}}
+<h1>Key patterns</h1>
+<p>You can browse keys matching these patterns.</p>
+<ul class="patterns">
+{{range .Patterns}}
+  <li>
+    <form method="get" action="/keys">
+      <input type="hidden" name="p" value="{{.}}">
+      <code>{{.}}</code>
+      <label>Contains <input type="search" name="q" placeholder="optional text"></label>
+      <button type="submit">Browse</button>
+    </form>
+  </li>
+{{end}}
+</ul>
+{{template "foot" .}}

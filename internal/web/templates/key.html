@@ -1,0 +1,27 @@
+{{template "head" .}}
+{{with .Data}}
+<p class="crumbs"><a href="/">Patterns</a>{{if .ListURL}} / <a href="{{.ListURL}}">keys</a>{{end}}</p>
+<h1 class="keyname">{{key .V.Key}}</h1>
+<dl class="meta">
+  <dt>Type</dt><dd>{{.V.Type}}</dd>
+  <dt>TTL</dt><dd>{{ttl .V.TTL}}</dd>
+  <dt>Memory</dt><dd>{{bytes .V.Memory}}</dd>
+  <dt>{{if eq .V.Type "string"}}Size{{else}}Elements{{end}}</dt><dd>{{if eq .V.Type "string"}}{{bytes .V.Length}}{{else}}{{.V.Length}}{{end}}</dd>
+</dl>
+{{if .V.Truncated}}<p class="warn">Showing the first part of this value only.</p>{{end}}
+{{if eq .V.Type "string"}}
+  <p class="format">Shown as {{.Rendered.Kind}}.
+  {{if or .Rendered.HasTypeHints .StripHints}}<a href="{{.ToggleURL}}">{{if .StripHints}}Show Jackson type hints{{else}}Hide Jackson type hints{{end}}</a>{{end}}</p>
+  <pre class="value">{{.Rendered.Text}}</pre>
+{{else}}
+  <table class="fields">
+    <thead><tr>{{if ne .V.Type "set"}}<th scope="col">{{if eq .V.Type "hash"}}Field{{else if eq .V.Type "zset"}}Score{{else if eq .V.Type "list"}}Index{{else}}Entry{{end}}</th>{{end}}<th scope="col">Value</th></tr></thead>
+    <tbody>
+    {{$set := eq .V.Type "set"}}
+    {{range .V.Fields}}<tr>{{if not $set}}<td><code>{{inline .Name}}</code></td>{{end}}<td><code>{{inline .Value}}</code></td></tr>
+    {{end}}
+    </tbody>
+  </table>
+{{end}}
+{{end}}
+{{template "foot" .}}

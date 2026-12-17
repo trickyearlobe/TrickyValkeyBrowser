@@ -1,0 +1,68 @@
+# Example deployment. Create the Secret yourself (or with your secrets operator):
+#
+#   kubectl -n keys create secret generic trickyvalkeybrowser \
+#     --from-literal=valkey-password=... \
+#     --from-literal=oidc-client-secret=... \
+#     --from-literal=session-key="$(openssl rand -base64 48)"
+#
+# Pin the image by digest in production.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trickyvalkeybrowser
+  namespace: keys
+  labels: { app: trickyvalkeybrowser }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: trickyvalkeybrowser }
+  template:
+    metadata:
+      labels: { app: trickyvalkeybrowser }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: browser
+          image: docker.io/trickyearlobe/trickyvalkeybrowser:0.1.0
+          ports:
+            - { name: http, containerPort: 8080 }
+          env:
+            - { name: TVB_PUBLIC_URL, value: "https://keys.example.com" }
+            - { name: TVB_OIDC_ISSUER, value: "https://sso.example.com/application/o/keys/" }
+            - { name: TVB_OIDC_CLIENT_ID, value: "trickyvalkeybrowser" }
+            - { name: TVB_OIDC_CLIENT_SECRET_FILE, value: /secrets/oidc-client-secret }
+            - { name: TVB_SESSION_KEY_FILE, value: /secrets/session-key }
+            - { name: TVB_VALKEY_ADDR, value: "valkey.keys.svc.cluster.local:6379" }
+            - { name: TVB_VALKEY_USERNAME, value: "browser" }
+            - { name: TVB_VALKEY_PASSWORD_FILE, value: /secrets/valkey-password }
+            - { name: TVB_ACCESS, value: "platform-admins=*;orders-team=orders:*" }
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: secrets, mountPath: /secrets, readOnly: true }
+      volumes:
+        - name: secrets
+          secret:
+            secretName: trickyvalkeybrowser
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: trickyvalkeybrowser
+  namespace: keys
+spec:
+  selector: { app: trickyvalkeybrowser }
+  ports:
+    - { name: http, port: 80, targetPort: http }
